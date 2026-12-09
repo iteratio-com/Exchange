@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+from contextlib import redirect_stdout
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import Any
 from urllib.parse import quote, urlparse, urlunparse
 
@@ -278,7 +281,7 @@ class RubrikRscApi:
         self.client_secret = _resolve_secret_reference(client_secret)
         self.token: str | None = None
         self.session = requests.Session()
-        self.session.headers.update({"accept": "application/json", "User-Agent": "CheckmkRubrikAgent/1.5.8"})
+        self.session.headers.update({"accept": "application/json", "User-Agent": "CheckmkRubrikAgent/1.5.10"})
         self.selected_cluster: dict[str, Any] | None = None
         self.timeout = timeout
         self.page_size = page_size
@@ -829,8 +832,66 @@ def _print_clusters(clusters: list[dict[str, Any]]) -> None:
     for cluster in clusters:
         print(cluster)
 
-def resolve_sections(args: argparse.Namespace, api: RubrikRscApi) -> None:
-    hostname_id_map = {}
+def _node_sections(
+    args: argparse.Namespace,
+    api: RubrikRscApi,
+    targets: dict[str, tuple[str, str]],
+) -> list[tuple[str, str, dict[str, Any]]]:
+    enabled = set(args.sections)
+    node_sections = {"node_status", "node_hardware_health", "node_disk_status"}
+    if not enabled & node_sections:
+        return []
+
+    translate = args.piggyback_hostname_translation
+    status = api.get_cluster_nodes_status() if translate or "node_status" in enabled else []
+    health = api.get_cluster_node_hardware_health() if "node_hardware_health" in enabled else []
+    disks = api.get_cluster_disk_status() if "node_disk_status" in enabled else []
+    rows = [
+        (section, _node_piggyback_name(record.get(id_field)), record)
+        for option, section, records, id_field in (
+            ("node_status", "rubrik_node", status, "id"),
+            ("node_hardware_health", "rubrik_node_hardware_health", health, "id"),
+            ("node_disk_status", "rubrik_node_disk", disks, "nodeId"),
+        )
+        if option in enabled
+        for record in records
+    ]
+    if not translate or not rows:
+        return rows
+
+    names: dict[str, str] = {}
+    for node in status:
+        if hostname := (node.get("hostname") or "").strip():
+            names.setdefault(_node_piggyback_name(node.get("id")), hostname)
+    if "node_hardware_health" not in enabled and any(node_id not in names for _, node_id, _ in rows):
+        health = api.get_cluster_node_hardware_health()
+    for node in health:
+        if hostname := (node.get("hostname") or "").strip():
+            names.setdefault(_node_piggyback_name(node.get("id")), hostname)
+
+    for node_id in dict.fromkeys(node_id for _, node_id, _ in rows):
+        _claim_piggyback_target(targets, names.get(node_id, node_id), (api.selected_cluster_uuid, node_id))
+    return [(section, names.get(node_id, node_id), row) for section, node_id, row in rows]
+
+
+def _claim_piggyback_target(
+    targets: dict[str, tuple[str, str]], target: str, owner: tuple[str, str],
+) -> None:
+    previous = targets.setdefault(target.casefold(), owner)
+    if previous != owner:
+        message = (
+            f"Rubrik piggyback target {target!r} is ambiguous: "
+            f"cluster {previous[0]!r}, {previous[1]!r} and cluster {owner[0]!r}, {owner[1]!r}"
+        )
+        raise RubrikApiError(message)
+
+
+def resolve_sections(
+    args: argparse.Namespace,
+    api: RubrikRscApi,
+    targets: dict[str, tuple[str, str]] | None = None,
+) -> None:
+    node_rows = _node_sections(args, api, targets if targets is not None else {})
     if "cluster_system_status" in args.sections:
         print("<<<rubrik_cluster_system_status:sep(0)>>>")
         print(api.get_cluster_system_status())
@@ -847,50 +908,11 @@ def resolve_sections(args: argparse.Namespace, api: RubrikRscApi) -> None:
         print("<<<rubrik_storage:sep(0)>>>")
         print(api.get_cluster_storage())
 
-    if "node_status" in args.sections:
-        for node in api.get_cluster_nodes_status():
-            hostname = node.get('hostname')
-            if hostname:
-                hostname = hostname.strip()
-            if args.piggyback_hostname_translation and hostname:
-                print(f"<<<<{_node_piggyback_name(hostname)}>>>>")
-                hostname_id_map[_node_piggyback_name(node.get('id'))] = hostname
-            else:
-                print(f"<<<<{_node_piggyback_name(node.get('id'))}>>>>")
-            print("<<<rubrik_node:sep(0)>>>")
-            print(node)
-            print("<<<<>>>>")
-
-    if "node_hardware_health" in args.sections:
-        for node in api.get_cluster_node_hardware_health():
-            hostname = node.get('hostname')
-            if hostname:
-                hostname = hostname.strip()
-            if args.piggyback_hostname_translation and hostname:
-                print(f"<<<<{_node_piggyback_name(hostname)}>>>>")
-                hostname_id_map[_node_piggyback_name(node.get('id'))] = hostname
-            else:
-                print(f"<<<<{_node_piggyback_name(node.get('id'))}>>>>")
-            print("<<<rubrik_node_hardware_health:sep(0)>>>")
-            print(node)
-            print("<<<<>>>>")
-
-    if "node_disk_status" in args.sections:
-        if not hostname_id_map and args.piggyback_hostname_translation:
-            # Fallback if only disk status is used
-            for node in api.get_cluster_nodes_status():
-                hostname = node.get('hostname')
-                if hostname and hostname.strip():
-                    hostname_id_map[_node_piggyback_name(node.get('id'))] = hostname.strip()
-        for disk in api.get_cluster_disk_status():
-            node_id = _node_piggyback_name(disk["nodeId"])
-            if args.piggyback_hostname_translation and node_id in hostname_id_map:
-                print(f"<<<<{hostname_id_map[node_id]}>>>>")
-            else:
-                print(f"<<<<{node_id}>>>>")
-            print("<<<rubrik_node_disk:sep(0)>>>")
-            print(disk)
-            print("<<<<>>>>")
+    for section, target, row in node_rows:
+        print(f"<<<<{target}>>>>")
+        print(f"<<<{section}:sep(0)>>>")
+        print(row)
+        print("<<<<>>>>")
 
 
 def resolve_cluster_section(args: argparse.Namespace, api: RubrikRscApi) -> None:
@@ -910,6 +932,19 @@ def resolve_cluster_section(args: argparse.Namespace, api: RubrikRscApi) -> None
                         severity = (data.get('severity') or '').lower()
                         print(f"{status_map.get(severity, status_map['fallback'])} {message.get('message') or ''} ")
         print("<<<<>>>>")
+
+def _resolve_saas_sections(args: argparse.Namespace, api: RubrikRscApi) -> None:
+    targets: dict[str, tuple[str, str]] = {}
+    for cluster in api.list_clusters():
+        api.overwrite_cluster(cluster.get("name", ""), cluster.get("id", ""))
+        api.resolve_cluster()
+        if args.piggyback_hostname_translation and api.cluster_name:
+            _claim_piggyback_target(targets, api.cluster_name, (api.selected_cluster_uuid, "cluster host"))
+        print(f"<<<<{api.cluster_name}>>>>")
+        resolve_sections(args, api, targets)
+        print("<<<<>>>>")
+        resolve_cluster_section(args, api)
+
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_arguments(argv)
@@ -944,15 +979,15 @@ def main(argv: list[str] | None = None) -> int:
             _print_clusters(clusters)
             return 0
 
-        if args.saas:
-            clusters = api.list_clusters()
-            for cluster in clusters:
-                api.overwrite_cluster(cluster.get('name', ''), cluster.get('id', ''))
-                api.resolve_cluster()
-                print(f"<<<<{api.cluster_name}>>>>")
-                resolve_sections(args, api)
-                print("<<<<>>>>")
-                resolve_cluster_section(args, api)
+        if args.saas and args.piggyback_hostname_translation:
+            # Keep partial output private until all cluster names have been checked.
+            with TemporaryFile(mode="w+", encoding="utf-8") as output:
+                with redirect_stdout(output):
+                    _resolve_saas_sections(args, api)
+                output.seek(0)
+                shutil.copyfileobj(output, sys.stdout)
+        elif args.saas:
+            _resolve_saas_sections(args, api)
         else:
             api.resolve_cluster()
             resolve_sections(args, api)
