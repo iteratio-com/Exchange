@@ -2,7 +2,9 @@
 
 ## Download
 
-Packaged download in this repository: **[rubrik_agent-1.5.8.mkp](rubrik_agent-1.5.8.mkp)**. The source and [package manifest](package_manifest.txt) are at **1.5.10**.
+Current version: **[Rubrik Agent 1.5.10](rubrik_agent-1.5.10.mkp)**.
+
+SHA-256: `8311dd053dde7f4d85eb12702ea4069547f586023a718252cd291eab11da16a7`
 
 ## Function
 
