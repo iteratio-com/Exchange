@@ -2,7 +2,7 @@
 
 ## Download
 
-Current version: **1.5.8** — [rubrik_agent-1.5.8.mkp](rubrik_agent-1.5.8.mkp).
+Packaged download in this repository: **[rubrik_agent-1.5.8.mkp](rubrik_agent-1.5.8.mkp)**. The source and [package manifest](package_manifest.txt) are at **1.5.10**.
 
 ## Function
 
@@ -25,7 +25,15 @@ Monitor a single cluster by name or UUID, or select **SaaS** in the special agen
 
 Node data is provided via piggyback. In SaaS mode, cluster hosts are also provided via piggyback. **Dynamic Host Configuration** is recommended to create these hosts automatically.
 
-Since version 1.5.8, Node Status, Disk, and Node Hardware Health use the same node ID as their piggyback host name. After upgrading, rediscover services on the node ID hosts and review any existing hardware health hosts that were previously created using node hostnames.
+### Node piggyback names
+
+By default, Node Status, Disk, and Node Hardware Health use the same normalized node ID as their piggyback target. To create or match Checkmk hosts by DNS name, enable **Piggyback translation from ID to Hostname for Nodes** in the special agent rule (introduced in 1.5.9).
+
+Since 1.5.10, all three sections use one target per node. The hostname reported by Node Status takes precedence. Hardware Health supplies missing hostnames, and the node ID is the fallback if neither endpoint has a usable name. This also applies when only the Disk section is enabled.
+
+With hostname translation enabled, ambiguous targets fail the agent run with the target name and both conflicting assignments in the error. This includes collisions across SaaS clusters. Check hostname uniqueness across the clusters monitored by a SaaS rule.
+
+After switching naming modes, review existing Dynamic Host Configuration hosts and rediscover services on the new targets.
 
 ### Event Logwatch
 
@@ -67,14 +75,13 @@ The request timeout is configurable. SSL certificate verification is enabled by 
 
 ## Checkmk version compatibility
 
-**Compatibility:** Checkmk 2.3–2.5. Successfully tested with Checkmk 2.5.0.
+**Minimum version declared in the manifest:** Checkmk 2.3.0b1. Version 1.5.10 was tested on Checkmk 2.5.0 with recorded cluster and node data. Hostname conflicts were tested with simulated API responses.
 
 Earlier packages:
 
 * Checkmk 2.1.0: `rubrik_agent-0.9.3.mkp` (deprecated)
 * Checkmk 2.2.0: `rubrik_agent-1.2.3.mkp`
 * Checkmk 2.3.0 and 2.4.0 with instance-based CDM: `rubrik_agent-1.4.3.mkp`
-* Checkmk 2.3.0 and 2.4.0 with cloud-based RSC: `rubrik_agent-1.5.8.mkp`
 
 ## Thanks!
 
@@ -128,3 +135,5 @@ Thanks to **Sebastian Häger** ([Sebastian.Haeger@sva.de](mailto:Sebastian.Haege
 * 1.5.6 Added selectable hardware health policy exceptions (Ignore/OK/WARN/CRIT), preserved monitoring of other components, and clarified Event Logwatch filter requirements.
 * 1.5.7 Fixed Event Logwatch state isolation by querying host and cluster UUID, including SaaS cluster switching.
 * 1.5.8 Unified node piggyback IDs, deferred event cursor updates until successful output, handled null event fields and ISO-8601 timestamps, fixed duplicate cluster status parsing, and restored correct Disk graph scaling.
+* 1.5.9 Merged Sebastian Häger’s PR (#36), including optional node hostname translation.
+* 1.5.10 Unified node hostname resolution across status, hardware health, and disk sections. Rejects ambiguous piggyback targets within and across SaaS clusters.
