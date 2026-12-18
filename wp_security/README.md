@@ -15,8 +15,6 @@ The Linux agent plugin uses WP-CLI to inventory WordPress core, plugins and them
 The package targets Checkmk 2.3 and 2.5. The monitored host needs Python 3.9 or later, WP-CLI, PHP with mysqli and outbound HTTPS access to the selected vulnerability feed. The plugin can detect Plesk PHP installations.
 
 > **Execution privileges**  
-> **Replace version 0.1.2 on monitored hosts immediately.** It can execute site-controlled PHP as root. After upgrading the MKP, rebuild and deploy the agent or replace the manual plugin. Disable the old plugin until deployment is complete.
->
 > Version 0.1.3 runs WP-CLI as the WordPress directory owner. When started as root, the agent switches to the owner's UID and primary GID and clears supplementary groups before executing WP-CLI. Keep the configured PHP and WP-CLI binaries and the agent configuration under administrator control.
 >
 > Use absolute paths without symlinks. Root-owned parent directories must have no group or world write access. From the first non-root directory down to the WordPress directory, ownership must be consistent. The agent skips root-owned sites, accounts with primary group 0 and ambiguous paths. It reports inspection errors under the directory path if the site URL is unavailable. Run service discovery again to see these entries.
