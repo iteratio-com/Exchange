@@ -27,6 +27,7 @@ Run:
 * **SAP MaxDB Plugin**: Checks the following things: General Status, Log/Database Utilization, Sessions, Backup Status for Checkmk 2.X
 * **SNMP Systemtime**: Gets the Timestamp of an SNMP-Device and compair it with the checmk-Server Time
 * **Windows System Updates With Ignore Option**: Ignore per strings specified update packages
+* **[WordPress Security](wp_security/)** monitors WordPress core, plugins and themes for known vulnerabilities and pending updates.
 * **WSUS set downtime**: Gets patchdate and -time information of the Windows registry and sets an accordingly downtime
 
 
