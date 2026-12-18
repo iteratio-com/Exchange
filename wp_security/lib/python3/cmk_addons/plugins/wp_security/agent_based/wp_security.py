@@ -58,20 +58,20 @@ _STATE_SORT_PRIORITY: dict[State, int] = {
 }
 
 
-def _parse_site_entry(entry: object, parsed: Section) -> None:
+def _parse_site_entry(entry: object, groups: dict[str, list[dict[str, Any]]]) -> None:
     if not isinstance(entry, dict):
         return
     site = str(entry.get("site") or "").strip()
     if not site:
         return
-    parsed[site] = entry
+    groups.setdefault(site, []).append(entry)
 
 
 def parse_wp_security(string_table: StringTable) -> Section:
     """Parse JSON lines from <<<wp_security:sep(0)>>> into a site-keyed dict."""
-    parsed: Section = {}
+    groups: dict[str, list[dict[str, Any]]] = {}
     if not string_table:
-        return parsed
+        return {}
 
     # Primary format: one JSON object per line
     all_lines: list[str] = []
@@ -88,22 +88,35 @@ def parse_wp_security(string_table: StringTable) -> Section:
             continue
         if isinstance(obj, list):
             for item in obj:
-                _parse_site_entry(item, parsed)
+                _parse_site_entry(item, groups)
         else:
-            _parse_site_entry(obj, parsed)
+            _parse_site_entry(obj, groups)
 
     # Fallback: single multi-line JSON payload
-    if not parsed and all_lines:
+    if not groups and all_lines:
         try:
             combined = json.loads("\n".join(all_lines))
         except ValueError:
-            return parsed
+            return {}
         if isinstance(combined, list):
             for item in combined:
-                _parse_site_entry(item, parsed)
+                _parse_site_entry(item, groups)
         else:
-            _parse_site_entry(combined, parsed)
+            _parse_site_entry(combined, groups)
 
+    # Keep unique service names stable. Qualify every duplicate by path.
+    parsed = {site: rows[0] for site, rows in groups.items() if len(rows) == 1}
+    for site, rows in groups.items():
+        if len(rows) == 1:
+            continue
+        for row in rows:
+            base = f"{site} [{row.get('path') or 'unknown path'}]"
+            item = base
+            index = 1
+            while item in parsed:
+                index += 1
+                item = f"{base} #{index}"
+            parsed[item] = row
     return parsed
 
 

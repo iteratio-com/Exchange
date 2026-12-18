@@ -2,7 +2,7 @@
 """Checkmk Linux Agent Plugin: WordPress Security & Vulnerability Monitoring.
 
 Discovers local WordPress installations, inspects core, plugins, and themes
-safely via wp-cli (with --skip-plugins --skip-themes --allow-root), matches
+via WP-CLI as the site owner, matches
 installed components against the cached Wordfence Intelligence Production
 Vulnerability Feed, and outputs one JSON payload per site under:
 
@@ -18,7 +18,9 @@ import argparse
 import glob
 import json
 import os
+import pwd
 import re
+import stat
 import shutil
 import subprocess
 import sys
@@ -379,9 +381,35 @@ def _is_php_script(wp_bin: str) -> bool:
     return False
 
 
+def _site_owner(wp_dir: Path) -> pwd.struct_passwd:
+    """Only trust a directory owner below a protected root-owned prefix."""
+    if not wp_dir.is_absolute() or ".." in wp_dir.parts:
+        raise ValueError("Expected an absolute WordPress path without '..'")
+    uid = 0
+    for directory in (*reversed(wp_dir.parents), wp_dir):
+        entry = directory.lstat()
+        if not stat.S_ISDIR(entry.st_mode):
+            raise ValueError(f"Unsafe directory or symlink: {directory}")
+        if uid and entry.st_uid != uid:
+            raise ValueError(f"Conflicting owners at {directory}")
+        uid = entry.st_uid
+        if not uid and entry.st_mode & 0o022:
+            raise ValueError(f"Writable parent directory: {directory}")
+    if not uid:
+        raise ValueError("WordPress directory is owned by root")
+    owner = pwd.getpwuid(uid)
+    if owner.pw_uid != uid or owner.pw_gid == 0:
+        raise ValueError("Unsafe site account")
+    if os.geteuid() and (os.geteuid() != uid or os.getuid() != uid
+                         or os.getegid() != owner.pw_gid or 0 in os.getgroups()):
+        raise ValueError("Agent account does not match the site owner")
+    return owner
+
+
 def _run_wp_cli(
     wp_bin: str,
     wp_dir: Path,
+    owner: pwd.struct_passwd,
     args: list[str],
     timeout: int = DEFAULT_WP_CLI_TIMEOUT,
     php_bin: str | None = None,
@@ -393,21 +421,31 @@ def _run_wp_cli(
         f"--path={wp_dir}",
         "--skip-plugins",
         "--skip-themes",
-        "--allow-root",
     ]
     if php_bin and _is_php_script(wp_bin):
         cmd = [php_bin, *wp_args]
     else:
         cmd = wp_args
 
-    env = os.environ.copy()
+    if not owner.pw_uid or not owner.pw_gid:
+        return 1, "", "Refusing privileged WP-CLI execution"
+    credentials: dict[str, Any] = {}
+    if os.geteuid() == 0:
+        if sys.version_info < (3, 9):
+            return 1, "", "Python 3.9+ required to drop privileges"
+        credentials.update(user=owner.pw_uid, group=owner.pw_gid, extra_groups=[])
+    env = {
+        "HOME": owner.pw_dir,
+        "USER": owner.pw_name,
+        "LOGNAME": owner.pw_name,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "WP_CLI_DISABLE_AUTO_CHECK_UPDATE": "1",
+    }
     if php_bin:
         env["WP_CLI_PHP"] = php_bin
         php_dir = os.path.dirname(php_bin)
         if php_dir:
             env["PATH"] = f"{php_dir}{os.pathsep}{env.get('PATH', '')}"
-    env.setdefault("WP_CLI_CACHE_DIR", "/tmp/wp-cli-cache-checkmk")
-    env.setdefault("WP_CLI_DISABLE_AUTO_CHECK_UPDATE", "1")
     try:
         proc = subprocess.run(
             cmd,
@@ -415,10 +453,14 @@ def _run_wp_cli(
             text=True,
             timeout=timeout,
             env=env,
+            cwd="/",
+            stdin=subprocess.DEVNULL,
+            errors="replace",
+            **credentials,
             check=False,
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return 1, "", str(exc)
 
 
@@ -429,7 +471,10 @@ def _extract_domain_from_url(url: str) -> str | None:
         return None
     if "://" not in url:
         url = f"https://{url}"
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return None
     host = (parsed.hostname or "").strip()
     if not host:
         return None
@@ -437,53 +482,27 @@ def _extract_domain_from_url(url: str) -> str | None:
     return f"{host}/{subpath}" if subpath else host
 
 
-def _extract_site_from_config_or_path(wp_dir: Path) -> str:
-    """Fallback site identifier extraction from wp-config.php or directory name."""
-    for cfg_path in (wp_dir / "wp-config.php", wp_dir.parent / "wp-config.php"):
-        if cfg_path.is_file():
-            try:
-                content = cfg_path.read_text(encoding="utf-8", errors="ignore")
-                match = re.search(
-                    r"define\s*\(\s*['\"](?:WP_SITEURL|WP_HOME)['\"]\s*,\s*['\"]([^'\"]+)['\"]",
-                    content,
-                )
-                if match:
-                    domain = _extract_domain_from_url(match.group(1))
-                    if domain:
-                        return domain
-            except OSError:
-                pass
-
-    # Plesk standard layout: /var/www/vhosts/<domain>/httpdocs
-    if wp_dir.name in ("httpdocs", "public_html", "htdocs", "www") and wp_dir.parent.name:
-        return wp_dir.parent.name
-    return wp_dir.name
-
-
-def _parse_version_php(wp_dir: Path) -> str:
-    """Fallback core version extraction directly from wp-includes/version.php."""
-    version_file = wp_dir / "wp-includes" / "version.php"
-    try:
-        content = version_file.read_text(encoding="utf-8", errors="ignore")
-        match = re.search(r"\$wp_version\s*=\s*['\"]([^'\"]+)['\"]", content)
-        if match:
-            return match.group(1).strip()
-    except OSError:
-        pass
-    return ""
-
-
-def _parse_json_list(raw: str) -> list[dict[str, Any]]:
-    """Safely parse a JSON array from wp-cli stdout."""
-    if not raw:
-        return []
+def _parse_json_list(raw: str, command: str, errors: list[str]) -> list[dict[str, Any]]:
+    """Keep usable rows and report incomplete inventories."""
     try:
         data = json.loads(raw)
-        if isinstance(data, list):
-            return [entry for entry in data if isinstance(entry, dict)]
     except ValueError:
-        pass
-    return []
+        errors.append(f"{command}: invalid or empty JSON output")
+        return []
+    if not isinstance(data, list):
+        errors.append(f"{command}: expected a JSON array")
+        return []
+    field = "version" if command == "core check-update" else "name"
+    rows = [row for row in data if isinstance(row, dict)
+            and isinstance(row.get(field), str) and row[field].strip()]
+    if len(rows) != len(data):
+        errors.append(f"{command}: skipped {len(data) - len(rows)} invalid entries")
+    if field == "name" and any(
+        str(row.get("status")).lower() != "dropin"
+        and not str(row.get("version") or "").strip() for row in rows
+    ):
+        errors.append(f"{command}: missing component version")
+    return rows
 
 
 def inspect_wp_site(
@@ -491,6 +510,7 @@ def inspect_wp_site(
     wp_bin: str | None,
     timeout: int = DEFAULT_WP_CLI_TIMEOUT,
     php_bin: str | None = None,
+    debug: bool = False,
 ) -> dict[str, Any]:
     """Inspect a single WordPress installation and return raw component data."""
     errors: list[str] = []
@@ -500,49 +520,69 @@ def inspect_wp_site(
     plugins: list[dict[str, Any]] = []
     themes: list[dict[str, Any]] = []
 
-    if wp_bin:
+    try:
+        owner = _site_owner(wp_dir)
+    except (OSError, KeyError, ValueError) as exc:
+        errors.append(f"WP-CLI skipped for {wp_dir}: {exc}")
+    else:
+        if not wp_bin:
+            errors.append("wp-cli binary not found")
+
+    if debug and errors:
+        print(f"[debug] path={str(wp_dir)!r} skipped={errors[0]!r}", file=sys.stderr)
+
+    if wp_bin and not errors:
         # 1. Primary site URL
         rc, out, _ = _run_wp_cli(
-            wp_bin, wp_dir, ["option", "get", "siteurl"], timeout, php_bin=php_bin
+            wp_bin, wp_dir, owner, ["option", "get", "siteurl"], timeout, php_bin=php_bin
         )
         if rc == 0 and out:
             site_id = _extract_domain_from_url(out.splitlines()[0])
 
+        if debug:
+            print(
+                f"[debug] site={site_id or wp_dir} path={str(wp_dir)!r} "
+                f"user={owner.pw_name} uid={owner.pw_uid} gid={owner.pw_gid}",
+                file=sys.stderr,
+            )
+
         # 2. Core version
         rc, out, err = _run_wp_cli(
-            wp_bin, wp_dir, ["core", "version"], timeout, php_bin=php_bin
+            wp_bin, wp_dir, owner, ["core", "version"], timeout, php_bin=php_bin
         )
         if rc == 0 and out:
             core_version = out.splitlines()[0].strip()
-        elif err:
-            errors.append(f"core version failed: {err}")
+        else:
+            errors.append(f"core version failed: {err or rc}")
 
         # 3. Core updates
-        rc, out, _ = _run_wp_cli(
+        rc, out, err = _run_wp_cli(
             wp_bin,
             wp_dir,
+            owner,
             ["core", "check-update", "--format=json"],
             timeout,
             php_bin=php_bin,
         )
-        if rc == 0 and out.startswith("["):
-            updates = _parse_json_list(out)
-            if updates:
-                # Prefer the highest available update version
-                versions = [str(u.get("version", "")).strip() for u in updates if u.get("version")]
-                if versions:
-                    core_update_version = versions[0]
+        if rc == 0:
+            for update in _parse_json_list(out, "core check-update", errors):
+                version = update["version"].strip()
+                if not core_update_version or compare_versions(version, core_update_version) > 0:
+                    core_update_version = version
+        else:
+            errors.append(f"core check-update failed: {err or rc}")
 
         # 4. Installed plugins
         rc, out, err = _run_wp_cli(
             wp_bin,
             wp_dir,
+            owner,
             ["plugin", "list", "--format=json"],
             timeout,
             php_bin=php_bin,
         )
         if rc == 0:
-            for item in _parse_json_list(out):
+            for item in _parse_json_list(out, "plugin list", errors):
                 plugins.append(
                     {
                         "name": str(item.get("name", "")).strip(),
@@ -552,19 +592,20 @@ def inspect_wp_site(
                         "update_version": str(item.get("update_version", "") or "").strip(),
                     }
                 )
-        elif err:
-            errors.append(f"plugin list failed: {err}")
+        else:
+            errors.append(f"plugin list failed: {err or rc}")
 
         # 5. Installed themes
         rc, out, err = _run_wp_cli(
             wp_bin,
             wp_dir,
+            owner,
             ["theme", "list", "--format=json"],
             timeout,
             php_bin=php_bin,
         )
         if rc == 0:
-            for item in _parse_json_list(out):
+            for item in _parse_json_list(out, "theme list", errors):
                 themes.append(
                     {
                         "name": str(item.get("name", "")).strip(),
@@ -574,15 +615,14 @@ def inspect_wp_site(
                         "update_version": str(item.get("update_version", "") or "").strip(),
                     }
                 )
-        elif err:
-            errors.append(f"theme list failed: {err}")
-    else:
-        errors.append("wp-cli binary not found")
-
-    if not core_version:
-        core_version = _parse_version_php(wp_dir)
+        else:
+            errors.append(f"theme list failed: {err or rc}")
     if not site_id:
-        site_id = _extract_site_from_config_or_path(wp_dir)
+        site_id = str(wp_dir)
+        if not errors:
+            errors.append("Could not determine WordPress site URL")
+    if not core_version and not errors:
+        errors.append("Could not determine WordPress core version")
 
     return {
         "site": site_id,
@@ -1201,6 +1241,7 @@ def collect_all_sites(
             wp_dir,
             wp_bin=wp_bin,
             timeout=wp_timeout,
+            debug=debug,
             php_bin=php_bin,
         )
         sites.append(site_data)
@@ -1335,7 +1376,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="Print diagnostic information (PHP/wp-cli paths, feed source) to stderr",
+        help="Print PHP/WP-CLI paths, site accounts and feed source to stderr",
     )
     return parser.parse_args(argv)
 
